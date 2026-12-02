@@ -1,0 +1,17 @@
+cat << 'EOF' > .gitignore
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+checkpoints/
+reconstructions/
+diffusion_samples/
+*.pth
+*.pt
+*.bmp
+*.png
+*.jpg
+*.jpeg
+EOF
