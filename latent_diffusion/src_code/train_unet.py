@@ -55,20 +55,15 @@ class LinearSchedule:
 def precompute_latent_dataset(vae, dataset, batch_size, device, augment_hflip=False):
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
     mus, logvars = [], []
-    default_target_size = None
+    target_sizes = None
 
     for imgs, _ in loader:
         imgs = imgs.to(device)
         encoded = vae.encode(imgs)
         if len(encoded) == 3:
             mu, logvar, batch_sizes = encoded
-            if default_target_size is None and batch_sizes is not None:
-                if isinstance(batch_sizes, (list, tuple)) and len(batch_sizes) > 0:
-                    first = batch_sizes[0]
-                    if isinstance(first, (list, tuple)) and len(first) == 2:
-                        default_target_size = tuple(first)
-                    elif len(batch_sizes) == 2 and all(isinstance(v, int) for v in batch_sizes):
-                        default_target_size = tuple(batch_sizes)
+            if target_sizes is None and batch_sizes is not None:
+                target_sizes = batch_sizes
         else:
             mu, logvar = encoded
 
@@ -86,7 +81,7 @@ def precompute_latent_dataset(vae, dataset, batch_size, device, augment_hflip=Fa
 
     all_mu = torch.cat(mus, dim=0)
     all_logvar = torch.cat(logvars, dim=0) if logvars else torch.zeros_like(all_mu)
-    return all_mu, all_logvar, (len(logvars) > 0), default_target_size
+    return all_mu, all_logvar, (len(logvars) > 0), target_sizes
 
 
 def sample_normalized_latents(mu, logvar, has_logvar, latent_mean, latent_std):
@@ -120,7 +115,7 @@ def train_epoch(
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", enabled=use_amp):
             pred_v = unet(z_noisy, t)
-            loss = F.mse_loss(pred_v, target_v)
+            loss = F.mse_loss(pred_v.float(), target_v.float())
 
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
@@ -134,7 +129,9 @@ def train_epoch(
 
 
 @torch.no_grad()
-def validate_epoch(loader, unet, schedule, latent_mean, latent_std, has_logvar, device):
+def validate_epoch(
+    loader, unet, schedule, latent_mean, latent_std, has_logvar, device
+):
     unet.eval()
     total_loss = 0.0
     use_amp = device.type == "cuda"
@@ -152,7 +149,7 @@ def validate_epoch(loader, unet, schedule, latent_mean, latent_std, has_logvar, 
 
         with torch.amp.autocast("cuda", enabled=use_amp):
             pred_v = unet(z_noisy, t)
-            loss = F.mse_loss(pred_v, target_v)
+            loss = F.mse_loss(pred_v.float(), target_v.float())
 
         total_loss += loss.item() * bs
 
@@ -202,8 +199,7 @@ def generate_and_save_samples(
 
     z_unnorm = (z * latent_std) + latent_mean
     if target_size is not None:
-        batch_target_sizes = [target_size for _ in range(num_samples)]
-        synthetic_images = vae.decode(z_unnorm, batch_target_sizes)
+        synthetic_images = vae.decode(z_unnorm, target_size)
     else:
         synthetic_images = vae.decode(z_unnorm)
 
@@ -216,11 +212,11 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}", flush=True)
 
-    BATCH_SIZE = 32
-    EPOCHS = 1200
+    BATCH_SIZE = 8
+    EPOCHS = 3000
     LR = 3e-4
     LATENT_CHANNELS = 4
-    DDIM_STEPS = 100
+    DDIM_STEPS = 500
     SAMPLE_EVERY = 25
     VAL_EVERY = 25
 
@@ -236,7 +232,7 @@ if __name__ == "__main__":
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5], std=[0.5]),
     ])
-    dataset = ImageDataset(root_dir="../../pad_dataset/scut/spoofed", transform=transform)
+    dataset = ImageDataset(root_dir="../../../pad_dataset/scut/spoofed", transform=transform)
     total_len = len(dataset)
     train_size = int(0.9 * total_len)
 
@@ -245,11 +241,13 @@ if __name__ == "__main__":
     val_subset = Subset(dataset, perm[train_size:])
 
     train_mu, train_logvar, has_logvar, target_size = precompute_latent_dataset(
-        vae, train_subset, batch_size=32, device=device, augment_hflip=True
+        vae, train_subset, batch_size=16, device=device, augment_hflip=False
     )
     val_mu, val_logvar, _, _ = precompute_latent_dataset(
-        vae, val_subset, batch_size=32, device=device, augment_hflip=False
+        vae, val_subset, batch_size=16, device=device, augment_hflip=False
     )
+
+    has_logvar = False
 
     init_z = sample_normalized_latents(train_mu, train_logvar, has_logvar, 0.0, 1.0)
     latent_mean = init_z.mean(dim=(0, 2, 3), keepdim=True).to(device)
@@ -265,14 +263,14 @@ if __name__ == "__main__":
         flush=True,
     )
 
-    unet = SkipLatentUNet(
+    unet = UNet(
         in_channels=LATENT_CHANNELS,
         out_channels=LATENT_CHANNELS,
         base_ch=64,
         dropout=0.1,
     ).to(device)
     schedule = LinearSchedule(timesteps=1000, beta_start=1e-4, beta_end=2e-2, device=device)
-    optimizer = torch.optim.AdamW(unet.parameters(), lr=LR, weight_decay=1e-2)
+    optimizer = torch.optim.AdamW(unet.parameters(), lr=LR, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-6)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 

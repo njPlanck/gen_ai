@@ -5,19 +5,13 @@ import torch.nn.functional as F
 
 
 def _num_groups(channels: int, max_groups: int = 32) -> int:
-    """Pick the largest valid GroupNorm group count <= max_groups that divides channels."""
     groups = min(max_groups, channels)
     while groups > 1 and channels % groups != 0:
         groups -= 1
     return groups
 
 
-def timestep_embedding(
-    timesteps: torch.Tensor,
-    dim: int,
-    max_period: int = 10000,
-) -> torch.Tensor:
-    """Create sinusoidal timestep embeddings of shape (B, dim)."""
+def timestep_embedding(timesteps: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:
     if timesteps.ndim != 1:
         timesteps = timesteps.view(-1)
 
@@ -34,9 +28,23 @@ def timestep_embedding(
     return embedding
 
 
-class ResBlock(nn.Module):
-    """Residual block with timestep conditioning and zero-initialized output branch."""
+class SelfAttention2d(nn.Module):
+    """Lightweight multi-head self-attention for the 9x20 bottleneck."""
 
+    def __init__(self, channels: int, num_heads: int = 4):
+        super().__init__()
+        self.norm = nn.GroupNorm(_num_groups(channels), channels)
+        self.attn = nn.MultiheadAttention(channels, num_heads, batch_first=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        normed = self.norm(x).view(b, c, h * w).transpose(1, 2)
+        out, _ = self.attn(normed, normed, normed, need_weights=False)
+        out = out.transpose(1, 2).view(b, c, h, w)
+        return x + out
+
+
+class ResBlock(nn.Module):
     def __init__(
         self,
         in_ch: int,
@@ -74,15 +82,18 @@ class ResBlock(nn.Module):
 
 
 class UNet(nn.Module):
-    """
-    UNet for latent diffusion using skip connections at every scale
-    (e.g., 4 x 36 x 80 -> 18 x 40 -> 9 x 20 bottleneck).
-    """
-
-    def __init__(self, in_channels: int = 4, out_channels: int = 4, base_ch: int = 64, channel_mults: tuple[int, int] = (1, 2), bottleneck_mult: int = 4, dropout: float = 0.1,):
+    def __init__(
+        self,
+        in_channels: int = 4,
+        out_channels: int = 4,
+        base_ch: int = 96,
+        channel_mults: tuple[int, int] = (1, 2),
+        bottleneck_mult: int = 3,
+        dropout: float = 0.1,
+    ):
         super().__init__()
         if len(channel_mults) != 2:
-            raise ValueError("This 2-stage SkipLatentUNet expects a 2-tuple for channel_mults.")
+            raise ValueError("Expects a 2-tuple for channel_mults.")
 
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -99,28 +110,31 @@ class UNet(nn.Module):
             nn.Linear(emb_ch, emb_ch),
         )
 
-        # Level 0 (e.g., 36 x 80)
+        # Level 0 (36 x 80) — dropout=0.0 preserves fine vein edges
         self.in_conv = nn.Conv2d(in_channels, ch0, kernel_size=3, padding=1)
-        self.down0_a = ResBlock(ch0, ch0, emb_ch, dropout=dropout)
-        self.down0_b = ResBlock(ch0, ch0, emb_ch, dropout=dropout)
-        self.pool0 = nn.AvgPool2d(kernel_size=2, stride=2)
+        self.down0_a = ResBlock(ch0, ch0, emb_ch, dropout=0.0)
+        self.down0_b = ResBlock(ch0, ch0, emb_ch, dropout=0.0)
+        self.down0_sample = nn.Conv2d(ch0, ch0, kernel_size=3, stride=2, padding=1)
 
-        # Level 1 (e.g., 18 x 40)
+        # Level 1 (18 x 40)
         self.down1_a = ResBlock(ch0, ch1, emb_ch, dropout=dropout)
         self.down1_b = ResBlock(ch1, ch1, emb_ch, dropout=dropout)
-        self.pool1 = nn.AvgPool2d(kernel_size=2, stride=2)
+        self.down1_sample = nn.Conv2d(ch1, ch1, kernel_size=3, stride=2, padding=1)
 
-        # Bottleneck without attention (e.g., 9 x 20)
+        # Bottleneck (9 x 20) with self-attention
         self.mid_a = ResBlock(ch1, ch_mid, emb_ch, dropout=dropout)
+        self.mid_attn = SelfAttention2d(ch_mid, num_heads=4)
         self.mid_b = ResBlock(ch_mid, ch_mid, emb_ch, dropout=dropout)
 
-        # Decoder Level 1 with skip connections from Level 1 encoder
+        # Decoder Level 1 with learned post-upsample conv
+        self.up1_conv = nn.Conv2d(ch_mid, ch_mid, kernel_size=3, padding=1)
         self.up1_a = ResBlock(ch_mid + ch1, ch1, emb_ch, dropout=dropout)
         self.up1_b = ResBlock(ch1 + ch1, ch1, emb_ch, dropout=dropout)
 
-        # Decoder Level 0 with skip connections from Level 0 encoder
-        self.up0_a = ResBlock(ch1 + ch0, ch0, emb_ch, dropout=dropout)
-        self.up0_b = ResBlock(ch0 + ch0, ch0, emb_ch, dropout=dropout)
+        # Decoder Level 0 with learned post-upsample conv & dropout=0.0
+        self.up0_conv = nn.Conv2d(ch1, ch1, kernel_size=3, padding=1)
+        self.up0_a = ResBlock(ch1 + ch0, ch0, emb_ch, dropout=0.0)
+        self.up0_b = ResBlock(ch0 + ch0, ch0, emb_ch, dropout=0.0)
 
         self.out_norm = nn.GroupNorm(_num_groups(ch0), ch0)
         self.out_conv = nn.Conv2d(ch0, out_channels, kernel_size=3, padding=1)
@@ -135,22 +149,23 @@ class UNet(nn.Module):
         h0 = self.in_conv(x)
         s0_a = self.down0_a(h0, emb)
         s0_b = self.down0_b(s0_a, emb)
-        p0 = self.pool0(s0_b)
+        p0 = self.down0_sample(s0_b)
 
         s1_a = self.down1_a(p0, emb)
         s1_b = self.down1_b(s1_a, emb)
-        p1 = self.pool1(s1_b)
+        p1 = self.down1_sample(s1_b)
 
-        # Bottleneck (pure residual blocks)
+        # Bottleneck
         m = self.mid_a(p1, emb)
+        m = self.mid_attn(m)
         m = self.mid_b(m, emb)
 
-        # Decoder with multi-scale skip connections
-        u1 = F.interpolate(m, size=s1_b.shape[-2:], mode="nearest")
+        # Decoder
+        u1 = self.up1_conv(F.interpolate(m, size=s1_b.shape[-2:], mode="nearest"))
         u1 = self.up1_a(torch.cat([u1, s1_b], dim=1), emb)
         u1 = self.up1_b(torch.cat([u1, s1_a], dim=1), emb)
 
-        u0 = F.interpolate(u1, size=s0_b.shape[-2:], mode="nearest")
+        u0 = self.up0_conv(F.interpolate(u1, size=s0_b.shape[-2:], mode="nearest"))
         u0 = self.up0_a(torch.cat([u0, s0_b], dim=1), emb)
         u0 = self.up0_b(torch.cat([u0, s0_a], dim=1), emb)
 
