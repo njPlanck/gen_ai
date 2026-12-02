@@ -1,0 +1,263 @@
+import copy
+import math
+import os
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Subset, TensorDataset
+from torchvision import transforms
+from torchvision.utils import save_image
+
+from vae_block import VAE
+from unet import SimpleUNet
+from train_vae import ImageDataset
+
+
+class EMA:
+    def __init__(self, model: nn.Module, decay: float = 0.995):
+        self.decay = decay
+        self.ema_model = copy.deepcopy(model).eval()
+        for p in self.ema_model.parameters():
+            p.requires_grad = False
+
+    @torch.no_grad()
+    def update(self, model: nn.Module):
+        for ema_p, model_p in zip(self.ema_model.parameters(), model.parameters()):
+            ema_p.mul_(self.decay).add_(model_p, alpha=1.0 - self.decay)
+
+
+class CosineSchedule:
+    """Cosine schedule with v-prediction support for crisp high-frequency synthesis."""
+    def __init__(self, timesteps: int = 1000, s: float = 0.008, device: str = "cpu"):
+        self.timesteps = timesteps
+        steps = timesteps + 1
+        x = torch.linspace(0, timesteps, steps, device=device, dtype=torch.float64)
+        ac = torch.cos(((x / timesteps) + s) / (1.0 + s) * math.pi * 0.5) ** 2
+        ac = ac / ac[0].clone()  # Normalize t=0 to 1.0
+
+        betas = 1.0 - (ac[1:] / ac[:-1])
+        self.betas = torch.clamp(betas, min=1e-5, max=0.999).float()
+        self.alphas = 1.0 - self.betas
+        self.alphas_cumprod = torch.cumprod(self.alphas, dim=0)
+
+        self.sqrt_ac = torch.sqrt(self.alphas_cumprod)
+        self.sqrt_one_minus_ac = torch.sqrt(1.0 - self.alphas_cumprod)
+        assert self.alphas_cumprod[-1] < 0.05, "Schedule bug: alphas_cumprod did not decay!"
+
+    def q_sample(self, x_start: torch.Tensor, t: torch.Tensor, noise: torch.Tensor = None):
+        if noise is None:
+            noise = torch.randn_like(x_start)
+        sa = self.sqrt_ac[t].view(-1, 1, 1, 1)
+        sb = self.sqrt_one_minus_ac[t].view(-1, 1, 1, 1)
+        return sa * x_start + sb * noise, noise
+
+    def get_v(self, x_start: torch.Tensor, noise: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        sa = self.sqrt_ac[t].view(-1, 1, 1, 1)
+        sb = self.sqrt_one_minus_ac[t].view(-1, 1, 1, 1)
+        return sa * noise - sb * x_start
+
+    def predict_start_and_noise_from_v(self, z_t: torch.Tensor, t: torch.Tensor, v: torch.Tensor):
+        sa = self.sqrt_ac[t].view(-1, 1, 1, 1)
+        sb = self.sqrt_one_minus_ac[t].view(-1, 1, 1, 1)
+        x_start = sa * z_t - sb * v
+        noise = sb * z_t + sa * v
+        return x_start, noise
+
+
+@torch.no_grad()
+def precompute_latent_dataset(vae, dataset, batch_size, device, augment_hflip=False):
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+    mus, logvars = [], []
+    target_sizes = None
+
+    for imgs, _ in loader:
+        imgs = imgs.to(device)
+        mu, logvar, target_sizes = vae.encode(imgs)
+        mus.append(mu)
+        if logvar is not None:
+            logvars.append(logvar)
+
+        if augment_hflip:
+            imgs_f = torch.flip(imgs, dims=(3,))
+            mu_f, logvar_f, _ = vae.encode(imgs_f)
+            mus.append(mu_f)
+            if logvar_f is not None:
+                logvars.append(logvar_f)
+
+    all_mu = torch.cat(mus, dim=0)
+    all_logvar = torch.cat(logvars, dim=0) if logvars else torch.zeros_like(all_mu)
+    return all_mu, all_logvar, (len(logvars) > 0), target_sizes
+
+
+def sample_normalized_latents(mu, logvar, has_logvar, latent_mean, latent_std):
+    if has_logvar:
+        std = torch.exp(0.5 * torch.clamp(logvar, -30.0, 20.0))
+        z = mu + std * torch.randn_like(mu)
+    else:
+        z = mu
+    return (z - latent_mean) / latent_std
+
+
+def train_epoch(loader, unet, ema, optimizer, scaler, schedule, latent_mean, latent_std, has_logvar, device):
+    unet.train()
+    total_loss = 0.0
+    use_amp = device.type == "cuda"
+
+    for mu, logvar in loader:
+        z_0 = sample_normalized_latents(mu, logvar, has_logvar, latent_mean, latent_std)
+        bs = z_0.shape[0]
+        t = torch.randint(0, schedule.timesteps, (bs,), device=device).long()
+
+        z_noisy, noise = schedule.q_sample(z_0, t)
+        target_v = schedule.get_v(z_0, noise, t)
+
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", enabled=use_amp):
+            pred_v = unet(z_noisy, t)
+            loss = F.mse_loss(pred_v, target_v)
+
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(unet.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+        ema.update(unet)
+
+        total_loss += loss.item() * bs
+
+    return total_loss / len(loader.dataset)
+
+
+@torch.no_grad()
+def validate_epoch(loader, unet, schedule, latent_mean, latent_std, has_logvar, device):
+    unet.eval()
+    total_loss = 0.0
+    use_amp = device.type == "cuda"
+
+    for mu, logvar in loader:
+        z_0 = sample_normalized_latents(mu, logvar, has_logvar, latent_mean, latent_std)
+        bs = z_0.shape[0]
+        t = torch.randint(0, schedule.timesteps, (bs,), device=device).long()
+
+        z_noisy, noise = schedule.q_sample(z_0, t)
+        target_v = schedule.get_v(z_0, noise, t)
+
+        with torch.amp.autocast("cuda", enabled=use_amp):
+            pred_v = unet(z_noisy, t)
+            loss = F.mse_loss(pred_v, target_v)
+
+        total_loss += loss.item() * bs
+
+    return total_loss / len(loader.dataset)
+
+
+@torch.no_grad()
+def generate_and_save_samples(
+    unet, vae, schedule, epoch, device, latent_mean, latent_std,
+    latent_channels, latent_hw, target_sizes, num_samples=4, ddim_steps=50
+):
+    unet.eval()
+    vae.eval()
+    os.makedirs("diffusion_samples", exist_ok=True)
+
+    step_indices = torch.linspace(0, schedule.timesteps - 1, ddim_steps, device=device).long()
+    step_indices = torch.flip(step_indices, dims=(0,))
+
+    z = torch.randn((num_samples, latent_channels, *latent_hw), device=device)
+
+    for idx in range(len(step_indices)):
+        t_cur = step_indices[idx]
+        t = torch.full((num_samples,), t_cur, device=device, dtype=torch.long)
+        pred_v = unet(z, t)
+
+        pred_z0, pred_noise = schedule.predict_start_and_noise_from_v(z, t, pred_v)
+        pred_z0 = torch.clamp(pred_z0, -4.0, 4.0)
+
+        alpha_prev = (
+            schedule.alphas_cumprod[step_indices[idx + 1]]
+            if idx + 1 < len(step_indices)
+            else torch.tensor(1.0, device=device)
+        )
+        z = torch.sqrt(alpha_prev) * pred_z0 + torch.sqrt(1.0 - alpha_prev) * pred_noise
+
+    z_unnorm = (z * latent_std) + latent_mean
+    synthetic_images = vae.decode(z_unnorm, target_sizes)
+
+    save_path = f"diffusion_samples/sample_epoch_{epoch + 1}.png"
+    save_image(synthetic_images.cpu(), save_path, nrow=2, normalize=True, value_range=(-1, 1))
+    print(f" -> Saved generated sample grid to {save_path}", flush=True)
+
+
+if __name__ == "__main__":
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}", flush=True)
+
+    BATCH_SIZE = 32
+    EPOCHS = 1200
+    LR = 3e-4
+    LATENT_CHANNELS = 4
+
+    os.makedirs("checkpoints", exist_ok=True)
+
+    vae = VAE(in_channels=1, latent_channels=LATENT_CHANNELS).to(device)
+    vae.load_state_dict(torch.load("checkpoints/best_vae.pth", map_location=device))
+    vae.eval()
+    for p in vae.parameters():
+        p.requires_grad = False
+
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.5], std=[0.5]),
+    ])
+    dataset = ImageDataset(root_dir="../../pad_dataset/scut/spoofed", transform=transform)
+    total_len = len(dataset)
+    train_size = int(0.9 * total_len)
+
+    perm = torch.randperm(total_len, generator=torch.Generator().manual_seed(42)).tolist()
+    train_subset = Subset(dataset, perm[:train_size])
+    val_subset = Subset(dataset, perm[train_size:])
+
+    train_mu, train_logvar, has_logvar, target_sizes = precompute_latent_dataset(
+        vae, train_subset, batch_size=32, device=device, augment_hflip=True
+    )
+    val_mu, val_logvar, _, _ = precompute_latent_dataset(
+        vae, val_subset, batch_size=32, device=device, augment_hflip=False
+    )
+
+    init_z = sample_normalized_latents(train_mu, train_logvar, has_logvar, 0.0, 1.0)
+    latent_mean = init_z.mean(dim=(0, 2, 3), keepdim=True)
+    latent_std = init_z.std(dim=(0, 2, 3), keepdim=True) + 1e-6
+    latent_hw = tuple(train_mu.shape[-2:])
+
+    train_loader = DataLoader(TensorDataset(train_mu, train_logvar), batch_size=BATCH_SIZE, shuffle=True)
+    val_loader = DataLoader(TensorDataset(val_mu, val_logvar), batch_size=BATCH_SIZE, shuffle=False)
+
+    print(f"Cached {train_mu.shape[0]} train latents & {val_mu.shape[0]} val latents | Shape: {latent_hw}", flush=True)
+
+    unet = SimpleUNet(in_channels=LATENT_CHANNELS, out_channels=LATENT_CHANNELS, base_ch=64, dropout=0.15).to(device)
+    ema = EMA(unet, decay=0.995)
+    schedule = CosineSchedule(timesteps=1000, device=device)
+    optimizer = torch.optim.AdamW(unet.parameters(), lr=LR, weight_decay=1e-2)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-6)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+
+    best_val_loss = float("inf")
+
+    for epoch in range(EPOCHS):
+        train_loss = train_epoch(train_loader, unet, ema, optimizer, scaler, schedule, latent_mean, latent_std, has_logvar, device)
+        scheduler.step()
+
+        if (epoch + 1) % 25 == 0 or epoch == 0:
+            val_loss = validate_epoch(val_loader, ema.ema_model, schedule, latent_mean, latent_std, has_logvar, device)
+            print(f"Epoch [{epoch + 1}/{EPOCHS}] | Train Loss: {train_loss:.5f} | Val Loss: {val_loss:.5f}", flush=True)
+
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                torch.save({
+                    "ema_state_dict": ema.ema_model.state_dict(),
+                    "latent_mean": latent_mean,
+                    "latent_std": latent_std,
+                    "target_sizes": target_sizes,
+                    }, "checkpoints/best_diffusion_unet.pth")
+            if (epoch + 1) % 10 == 0 or epoch == 0:
+                generate_and_save_samples(ema.ema_model, vae, schedule, epoch, device, latent_mean, latent_std, LATENT_CHANNELS, latent_hw, target_sizes, num_samples=4, ddim_steps=50)
