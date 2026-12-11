@@ -86,9 +86,9 @@ class UNet(nn.Module):
         self,
         in_channels: int = 4,
         out_channels: int = 4,
-        base_ch: int = 96,
+        base_ch: int = 48,
         channel_mults: tuple[int, int] = (1, 2),
-        bottleneck_mult: int = 3,
+        bottleneck_mult: int = 2,
         dropout: float = 0.1,
     ):
         super().__init__()

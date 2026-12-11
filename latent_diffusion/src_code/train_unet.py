@@ -11,22 +11,21 @@ from unet import UNet
 from train_vae import ImageDataset
 
 
-class LinearSchedule:
-    """Linear beta noise schedule with v-prediction helpers."""
+class CosineSchedule:
+    """Cosine noise schedule with zero terminal SNR for v-prediction."""
 
-    def __init__(
-        self,
-        timesteps: int = 1000,
-        beta_start: float = 1e-4,
-        beta_end: float = 2e-2,
-        device: torch.device | str = "cpu",
-    ):
+    def __init__(self, timesteps: int = 1000, s: float = 0.008, device: torch.device | str = "cpu"):
         self.timesteps = timesteps
         self.device = torch.device(device)
 
-        self.betas = torch.linspace(beta_start, beta_end, timesteps, device=self.device, dtype=torch.float32)
-        self.alphas = 1.0 - self.betas
-        self.alphas_cumprod = torch.cumprod(self.alphas, dim=0)
+        steps = torch.linspace(0, timesteps, timesteps + 1, device=self.device, dtype=torch.float64)
+        alphas_cumprod = torch.cos(((steps / timesteps) + s) / (1.0 + s) * (math.pi / 2.0)) ** 2
+        alphas_cumprod = alphas_cumprod / alphas_cumprod[0]
+
+        # Enforce zero terminal SNR at t = T - 1 so training matches pure N(0, I) inference
+        sqrt_ac = torch.sqrt(alphas_cumprod[:-1])
+        sqrt_ac = (sqrt_ac - sqrt_ac[-1]) / (sqrt_ac[0] - sqrt_ac[-1]) * sqrt_ac[0]
+        self.alphas_cumprod = (sqrt_ac ** 2).to(torch.float32)
 
         self.sqrt_ac = torch.sqrt(self.alphas_cumprod)
         self.sqrt_one_minus_ac = torch.sqrt(1.0 - self.alphas_cumprod)
@@ -49,6 +48,7 @@ class LinearSchedule:
         x_start = sa * z_t - sb * v
         noise = sb * z_t + sa * v
         return x_start, noise
+
 
 
 @torch.no_grad()
@@ -87,7 +87,8 @@ def precompute_latent_dataset(vae, dataset, batch_size, device, augment_hflip=Fa
 def sample_normalized_latents(mu, logvar, has_logvar, latent_mean, latent_std):
     if has_logvar:
         std = torch.exp(0.5 * torch.clamp(logvar, -30.0, 20.0))
-        z = mu + std * torch.randn_like(mu)
+        # z = mu + std * torch.randn_like(mu)
+        z = (mu - latent_mean) / latent_std
     else:
         z = mu
     return (z - latent_mean) / latent_std
@@ -213,10 +214,10 @@ if __name__ == "__main__":
     print(f"Using device: {device}", flush=True)
 
     BATCH_SIZE = 8
-    EPOCHS = 3000
-    LR = 3e-4
+    EPOCHS = 2000
+    LR = 1e-4
     LATENT_CHANNELS = 4
-    DDIM_STEPS = 500
+    DDIM_STEPS = 100
     SAMPLE_EVERY = 25
     VAL_EVERY = 25
 
@@ -266,11 +267,12 @@ if __name__ == "__main__":
     unet = UNet(
         in_channels=LATENT_CHANNELS,
         out_channels=LATENT_CHANNELS,
-        base_ch=64,
-        dropout=0.1,
+        base_ch=48,
+        bottleneck_mult=2,
+        dropout=0.2,
     ).to(device)
-    schedule = LinearSchedule(timesteps=1000, beta_start=1e-4, beta_end=2e-2, device=device)
-    optimizer = torch.optim.AdamW(unet.parameters(), lr=LR, weight_decay=1e-4)
+    schedule = CosineSchedule(timesteps=1000, device=device)
+    optimizer = torch.optim.AdamW(unet.parameters(), lr=LR, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-6)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
