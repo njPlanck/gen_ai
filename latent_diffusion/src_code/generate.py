@@ -11,8 +11,8 @@ def export_synthetic_dataset(
     total_images: int = 1000,
     batch_size: int = 32,
     ddim_steps: int = 100,
-    eta: float = 0.35,
-    clamp_range: float = 3.0,
+    eta: float = 0.15,
+    clamp_range: float = None,
     out_dir: str = "../../../pad_dataset/scut/synthetic_spoofed",
 ):
     os.makedirs(out_dir, exist_ok=True)
